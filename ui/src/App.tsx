@@ -13,8 +13,18 @@ const predicates: Record<Filter, string | null> = {
   email: "array_contains(pii_types, 'EMAIL')",
 };
 
-function Code({ text }: { text: string }) {
-  return <pre><code>{text.split("\n").map((line, i) => <span key={i} className={/scan\(|has_pii|pii_types|from datafog/.test(line) ? "added-line" : ""}>{line || " "}</span>)}</code></pre>;
+type CodeLine = string | { text: string; added?: boolean };
+
+function Code({ lines, text }: { lines?: CodeLine[]; text?: string }) {
+  const items: CodeLine[] = lines ?? (text ?? "").split("\n").map(line => ({
+    text: line,
+    added: /scan\(|has_pii|pii_types|from datafog/.test(line),
+  }));
+  return <pre><code>{items.map((item, i) => {
+    const line = typeof item === "string" ? item : item.text;
+    const isAdded = typeof item === "string" ? false : Boolean(item.added);
+    return <span key={i} className={isAdded ? "added-line" : ""}>{line || " "}</span>;
+  })}</code></pre>;
 }
 
 function TrainingTable({ result, enriched, populated = true }: { result: Result; enriched: boolean; populated?: boolean }) {
@@ -64,7 +74,39 @@ export default function App() {
     else setSlide(value => value + 1);
   }
   const added = slide === 1 && stage >= 2;
-  const code = [added ? "from datafog_core import scan\n" : "", "@chunker(version=\"training-ingestion-v2\", num_cpus=0.25)", "def prepare_training_rows(raw_text):", "    # …prepare training chunks…", ...(added ? ["    findings = scan(text, {\"entities\":", "        [\"EMAIL\", \"PHONE\", \"SSN\", \"CREDIT_CARD\"]})"] : []), "    yield TrainingRow(", "        chunk_index=chunk_index,", "        text=text,", ...(added ? ["        has_pii=bool(findings),", "        pii_types=sorted({", "            item.entity_type for item in findings", "        }),"] : []), "    )"].join("\n").trim();
+  const codeLines: CodeLine[] = [
+    ...(added ? [{ text: "from datafog_core import scan", added: true }, ""] : []),
+    "@chunker(",
+    "    version=\"training-ingestion-v2\",",
+    "    num_cpus=0.25,",
+    ")",
+    "def prepare_training_rows(raw_text):",
+    "    # …prepare training chunks…",
+    ...(added ? [
+      { text: "    findings = scan(text, {\"entities\": [", added: true },
+      { text: "        \"EMAIL\", \"PHONE\", \"SSN\", \"CREDIT_CARD\",", added: true },
+      { text: "    ]})", added: true },
+    ] : []),
+    "    yield TrainingRow(",
+    "        chunk_index=chunk_index,",
+    "        text=text,",
+    ...(added ? [
+      { text: "        has_pii=bool(findings),", added: true },
+      { text: "        pii_types=sorted({", added: true },
+      { text: "            item.entity_type for item in findings", added: true },
+      { text: "        }),", added: true },
+    ] : []),
+    "    )",
+  ];
+  const schemaLines: CodeLine[] = [
+    "class TrainingRow(NamedTuple):",
+    "    chunk_index: int",
+    "    text: str",
+    ...(added ? [
+      { text: "    has_pii: bool", added: true },
+      { text: "    pii_types: list[str]", added: true },
+    ] : []),
+  ];
   const selected = {...result, rows: result.rows.filter(row => filter === "all" || (filter === "clean" ? result.selected_keys.includes(`${row.asset_id}:${row.chunk_index}`) : filter === "email" ? row.pii_types.includes("EMAIL") : row.has_pii))};
   function downloadManifest() {
     const manifest = {table_name: result.table_name, version: result.version, job_id: result.job_id, filter: predicates[filter], rows: selected.rows};
@@ -81,15 +123,15 @@ export default function App() {
       {slide === 0 && <p className="intro">DataFog detects PII in text. This demo shows how it can run inside a LanceDB ingestion UDF to help researchers select training data.</p>}
       {slide < 2 && <>
         <div className={`workflow stage-${stage}`}>
-          <div className="code-panel"><div className="panel-label">Ingestion UDF</div><Code text={code}/>
-            <div className="schema-inline"><div className="panel-label">Output schema</div><Code text={`class TrainingRow(NamedTuple):\n    chunk_index: int\n    text: str${added ? "\n    has_pii: bool\n    pii_types: list[str]" : ""}`}/></div>
+          <div className="code-panel"><div className="panel-label">Ingestion UDF</div><Code lines={codeLines}/>
+            <div className="schema-inline"><div className="panel-label">Output schema</div><Code lines={schemaLines}/></div>
           </div>
           <div className="transfer" aria-hidden="true"><span>→</span><i/><i/><i/></div>
           <div className="workflow-table"><TrainingTable result={result} enriched={slide === 1 && stage === 3} populated={slide === 1 || stage === 3}/></div>
         </div>
         <div className="action-row"><button className="text-button" onClick={() => setReplay(value => value + 1)}>Replay animation</button></div>
       </>}
-      {slide === 2 && <><div className="filters" role="group" aria-label="Filter training rows">{([["all", "All rows"], ["clean", "No PII detected"], ["flagged", "PII detected"], ["email", "Email"]] as const).map(([value, label]) => <button key={value} aria-pressed={filter === value} onClick={() => setFilter(value)}>{label}</button>)}</div><div className="query"><code>{`training.search()${predicates[filter] ? `.where("${predicates[filter]}")` : ""}`}</code></div><TrainingTable result={selected} enriched/><div className="action-row"><button className="primary" onClick={downloadManifest}>Download batch manifest</button></div><div className="implementation-tools"><details><summary>Full implementation</summary><Code text={`from typing import Iterator, NamedTuple, Optional\nfrom geneva import chunker\nfrom datafog_core import scan\n\n${result.udf}\n\n${result.pipeline}`}/></details></div></>}
+      {slide === 2 && <><div className="filters" role="group" aria-label="Filter training rows">{([["all", "All rows"], ["clean", "No PII detected"], ["flagged", "PII detected"], ["email", "Email"]] as const).map(([value, label]) => <button key={value} aria-pressed={filter === value} onClick={() => setFilter(value)}>{label}</button>)}</div><div className="query"><code>{`training.search()${predicates[filter] ? `.where("${predicates[filter]}")` : ""}`}</code></div><TrainingTable result={selected} enriched/><div className="action-row"><button className="primary" onClick={downloadManifest}>Download batch manifest</button></div><div className="implementation-tools"><details onToggle={e => { if (e.currentTarget.open) e.currentTarget.scrollIntoView({ behavior: "smooth", block: "nearest" }); }}><summary>Full implementation</summary><Code text={`from typing import Iterator, NamedTuple, Optional\nfrom geneva import chunker\nfrom datafog_core import scan\n\n${result.udf}\n\n${result.pipeline}`}/></details></div></>}
     </section></main>
     <nav className="slide-nav" aria-label="Slides"><button className="nav-button" disabled={slide === 0} onClick={() => setSlide(value => value - 1)} aria-label="Previous slide">←</button><div className="progress">{titles.map((title, i) => <button key={title} aria-label={`Slide ${i + 1}: ${title}`} aria-current={i === slide ? "step" : undefined} onClick={() => setSlide(i)}><span/></button>)}</div><button className="nav-button next" onClick={next}>{slide === 2 ? "Restart" : "Next"}<span aria-hidden="true">→</span></button></nav>
   </div>;
