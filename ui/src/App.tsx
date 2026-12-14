@@ -51,13 +51,13 @@ const slides = [
     nav: 'The training data gap',
     heading: 'Prepare cleaner training data in LanceDB',
     intro:
-      'Teams store customer conversations and logs in LanceDB to train models, but raw text carries emails, phone numbers, SSNs, and card numbers. Without entity columns on each row, training queries cannot see which rows are safe to include.',
+      'The highlighted details are buried in conversation text. Without a PII flag, a training query has to check the text of each row.',
   },
   {
     nav: 'Add entity columns',
     heading: 'Add entity columns as rows land',
     intro:
-      'Add DataFog inside your existing LanceDB ingestion UDF with no separate privacy pipeline or backfill job for new rows. As each chunk is written to training_data, DataFog scans the text and adds has_pii and pii_types.',
+      'DataFog scans each chunk inside your existing LanceDB ingestion UDF. It writes has_pii and pii_types alongside the text in training_data.',
   },
   {
     nav: 'Select training batches',
@@ -92,12 +92,6 @@ const iconPaths = {
     </>
   ),
   down: <path d="m6 9 6 6 6-6" />,
-  arrowDown: (
-    <>
-      <path d="M12 5v14" />
-      <path d="m19 12-7 7-7-7" />
-    </>
-  ),
   download: (
     <>
       <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
@@ -152,7 +146,7 @@ function Code({ lines, text }: { lines?: CodeLine[]; text?: string }) {
   );
 }
 
-function renderSourceSlice(text: string, offset: number, findings: SampleRow['findings']) {
+function renderSourceSlice(text: string, offset: number, findings: SampleRow['findings'], redacted = false) {
   const lineEnd = offset + text.length;
   const lineFindings = findings
     .filter(f => f.start >= offset && f.end <= lineEnd)
@@ -163,14 +157,27 @@ function renderSourceSlice(text: string, offset: number, findings: SampleRow['fi
   for (const finding of lineFindings) {
     if (finding.start > cursor) parts.push(text.slice(cursor - offset, finding.start - offset));
     parts.push(
-      <mark key={finding.start} title={labels[finding.type] ?? finding.type}>
-        {text.slice(finding.start - offset, finding.end - offset)}
+      <mark key={finding.start} title={labels[finding.type] ?? finding.type} className={redacted ? 'removed' : undefined}>
+        {redacted ? `[${finding.type}]` : text.slice(finding.start - offset, finding.end - offset)}
       </mark>,
     );
     cursor = finding.end;
   }
   if (cursor < lineEnd) parts.push(text.slice(cursor - offset));
   return parts;
+}
+
+const sentences = new Intl.Segmenter('en', { granularity: 'sentence' });
+
+function ConversationExcerpt({ row, redacted }: { row: EnrichedRow; redacted: boolean }) {
+  // Keep the original offsets so every match survives trimming, even across sentences.
+  const segments = sentences.segment(row.text);
+  const first = segments.containing(row.findings[0]?.start ?? 0)!;
+  const end = row.findings.at(-1)?.end;
+  const last = end ? segments.containing(end - 1)! : first;
+  const start = first.index + (first.segment.match(speakerPattern)?.[0].length ?? 0);
+  const excerpt = row.text.slice(start, last.index + last.segment.length).trimEnd();
+  return <span className="excerpt">“{renderSourceSlice(excerpt, start, row.findings, redacted)}”</span>;
 }
 
 function ConversationTurns({
@@ -180,7 +187,8 @@ function ConversationTurns({
   row: EnrichedRow;
   redacted?: boolean;
 }) {
-  const rawText = redacted ? redactedById.get(row.asset_id) ?? row.text : row.text;
+  const rawText = redacted ? redactedById.get(row.asset_id) : row.text;
+  if (!rawText) return <p>Redacted preview unavailable.</p>;
   const lines = rawText.split('\n');
   let cursor = 0;
 
@@ -230,97 +238,97 @@ function matchesFilter(row: EnrichedRow, filter: Filter) {
 function TrainingTable({
   tableRows,
   enriched,
-  populated = true,
-  activeId,
-  onSelect,
-  footerText,
+  showDetails = false,
+  onReplay,
 }: {
   tableRows: EnrichedRow[];
   enriched: boolean;
-  populated?: boolean;
-  activeId: string;
-  onSelect: (id: string) => void;
-  footerText?: string;
+  showDetails?: boolean;
+  onReplay?: () => void;
 }) {
+  const [redacted, setRedacted] = useState(false);
+  const flagged = tableRows.filter(row => row.has_pii).length;
+
   return (
     <div className="result-panel">
       <div className="table-title">
         <code>training_data</code>
-        <span className="table-hint">Select a row to inspect</span>
+        {showDetails && flagged > 0 ? (
+          <div className="mode-toggle" role="group" aria-label="Text preview mode">
+            <button type="button" aria-pressed={!redacted} onClick={() => setRedacted(false)}>Detected</button>
+            <button type="button" aria-pressed={redacted} onClick={() => setRedacted(true)}>Redacted</button>
+          </div>
+        ) : (
+          <span className="table-hint">Synthetic conversations</span>
+        )}
+        {onReplay && (
+          <button type="button" className="text-button" onClick={onReplay} aria-label="Replay animation">
+            <Icon name="replay" /> Replay
+          </button>
+        )}
       </div>
-      <div className="table-scroll">
-        <table className={enriched ? 'enriched-table' : undefined}>
-          <thead>
-            <tr>
-              <th>row_id / conversation</th>
-              {enriched && (
-                <>
-                  <th>has_pii</th>
-                  <th>pii_types</th>
-                </>
-              )}
-            </tr>
-          </thead>
-          <tbody>
-            {populated ? (
-              tableRows.map(row => {
-                const isActive = row.asset_id === activeId;
-                return (
-                  <tr
-                    key={row.key}
-                    className={isActive ? 'active-row' : undefined}
-                    onClick={() => onSelect(row.asset_id)}
-                  >
-                    <td>
-                      <button
-                        type="button"
-                        className="row-select-btn"
-                        aria-pressed={isActive}
-                        onClick={e => {
-                          e.stopPropagation();
-                          onSelect(row.asset_id);
-                        }}
-                      >
-                        <span className="row-id">{row.key}</span>
-                        <span className="row-name">{row.title}</span>
-                      </button>
-                    </td>
-                    {enriched && (
-                      <>
-                        <td className={row.has_pii ? 'detected' : 'clean-val'}>{String(row.has_pii)}</td>
-                        <td>
-                          {row.pii_types.length ? (
-                            <div className="badge-list">
-                              {row.pii_types.map(type => (
-                                <span className="pii-type" key={type}>
-                                  {type}
-                                </span>
-                              ))}
-                            </div>
-                          ) : (
-                            <span className="empty">[]</span>
-                          )}
-                        </td>
-                      </>
-                    )}
-                  </tr>
-                );
-              })
-            ) : (
-              <tr>
-                <td className="empty-table">Ingesting 6 training rows…</td>
-              </tr>
+      <table aria-label="Training data" className={enriched ? 'enriched-table' : undefined}>
+        <thead>
+          <tr>
+            <th scope="col">row_id / conversation</th>
+            {enriched && (
+              <>
+                <th scope="col">has_pii</th>
+                <th scope="col">pii_types</th>
+              </>
             )}
-          </tbody>
-        </table>
-      </div>
+          </tr>
+        </thead>
+        <tbody>
+          {tableRows.map(row => {
+            const preview = (
+              <span className="row-preview">
+                <span className="row-heading">
+                  <span className="row-id">{row.key}</span>
+                  <span className="row-name">{row.title}</span>
+                </span>
+                <ConversationExcerpt row={row} redacted={redacted} />
+              </span>
+            );
+            return (
+              <tr key={row.key}>
+                <td>
+                  {showDetails ? (
+                    <details className="conversation">
+                      <summary><Icon name="down" />{preview}</summary>
+                      <ConversationTurns row={row} redacted={redacted && row.has_pii} />
+                    </details>
+                  ) : preview}
+                </td>
+                {enriched && (
+                  <>
+                    <td className={row.has_pii ? 'detected' : 'clean-val'}>
+                      <span className="field-label" aria-hidden="true">has_pii</span>
+                      {String(row.has_pii)}
+                    </td>
+                    <td>
+                      <span className="field-label" aria-hidden="true">pii_types</span>
+                      {row.pii_types.length ? (
+                        <div className="badge-list">
+                          {row.pii_types.map(type => <span className="pii-type" key={type}>{type}</span>)}
+                        </div>
+                      ) : (
+                        <span className="empty">[]</span>
+                      )}
+                    </td>
+                  </>
+                )}
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
       <div className="table-footer">
-        <span>{footerText ?? `${populated ? tableRows.length : 0} rows`}</span>
-        {!enriched && populated && <span className="footer-warn">No entity columns</span>}
-        {enriched && populated && (
-          <span className="footer-meta">
-            {tableRows.filter(r => r.has_pii).length} flagged · {tableRows.filter(r => !r.has_pii).length} clean
-          </span>
+        <span>{showDetails ? `${tableRows.length} of ${rows.length} rows selected` : `${tableRows.length} rows`}</span>
+        {enriched ? (
+          <span className="footer-meta">{flagged} flagged · {tableRows.length - flagged} clean</span>
+        ) : (
+          <span className="footer-warn">No entity columns</span>
         )}
       </div>
     </div>
@@ -332,8 +340,6 @@ export default function App() {
   const [stage, setStage] = useState(0);
   const [replay, setReplay] = useState(0);
   const [filter, setFilter] = useState<Filter>('clean');
-  const [activeId, setActiveId] = useState('doc_002');
-  const [viewMode, setViewMode] = useState<'original' | 'redacted'>('original');
 
   useEffect(() => {
     const campaign = new URLSearchParams(window.location.search).get('ref');
@@ -382,7 +388,7 @@ export default function App() {
 
   useEffect(() => {
     setStage(0);
-    if (slide === 2) return;
+    if (slide !== 1) return;
     if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
       setStage(3);
       return;
@@ -396,32 +402,18 @@ export default function App() {
   }, [slide, replay]);
 
   const filteredRows = rows.filter(row => matchesFilter(row, filter));
-  const visibleRows = slide === 2 ? filteredRows : rows;
-  const inspectedRow =
-    visibleRows.find(r => r.asset_id === activeId) ?? visibleRows[0] ?? rows[0]!;
-
-  useEffect(() => {
-    setViewMode('original');
-  }, [inspectedRow.asset_id, slide, filter]);
-
-  function goToSlide(index: number) {
-    setSlide(index);
-    if (index < 2) setActiveId('doc_002');
-  }
 
   function next() {
     if (slide === 2) {
       setFilter('clean');
-      goToSlide(0);
+      setSlide(0);
     } else {
-      goToSlide(slide + 1);
+      setSlide(slide + 1);
     }
   }
 
   const currentSlide = slides[slide]!;
   const added = slide === 1 && stage >= 2;
-  const tableEnriched = (slide === 1 && stage === 3) || slide === 2;
-  const tablePopulated = slide >= 1 || stage === 3;
   const currentFilter = filterMeta.find(f => f.id === filter)!;
 
   const codeLines: CodeLine[] = [
@@ -511,7 +503,7 @@ export default function App() {
             type="button"
             className="step-tab"
             aria-current={index === slide ? 'step' : undefined}
-            onClick={() => goToSlide(index)}
+            onClick={() => setSlide(index)}
           >
             <span className="step-num">{index + 1}.</span>
             <span>{item.nav}</span>
@@ -528,7 +520,7 @@ export default function App() {
 
           {slide < 2 && (
             <>
-              <div className={`workflow stage-${stage}`}>
+              <div className={`workflow stage-${slide === 1 ? stage : 0}`}>
                 <div className="code-panel">
                   <div className="panel-head">
                     <span className="panel-label">Ingestion UDF</span>
@@ -553,14 +545,9 @@ export default function App() {
                 </div>
 
                 <div className="transfer" aria-hidden="true">
-                  <span className={`transfer-label ${slide === 1 && stage >= 2 ? 'active' : ''}`}>
+                  <span className={`transfer-label ${added ? 'active' : ''}`}>
                     <span>{slide === 1 ? 'DataFog' : 'Ingest'}</span>
-                    <span className="transfer-icon-desktop">
-                      <Icon name="right" />
-                    </span>
-                    <span className="transfer-icon-mobile">
-                      <Icon name="arrowDown" />
-                    </span>
+                    <Icon name="right" />
                   </span>
                   <i />
                   <i />
@@ -570,68 +557,15 @@ export default function App() {
                 <div className="workflow-table">
                   <TrainingTable
                     tableRows={rows}
-                    enriched={tableEnriched}
-                    populated={tablePopulated}
-                    activeId={inspectedRow.asset_id}
-                    onSelect={setActiveId}
+                    enriched={slide === 1 && stage === 3}
+                    onReplay={slide === 1 ? () => setReplay(value => value + 1) : undefined}
                   />
                 </div>
               </div>
 
-              <div className="inspector-card" aria-label="Selected row inspection">
-                <div className="inspector-head">
-                  <div className="inspector-title-group">
-                    <span className="inspector-eyebrow">Inspecting row</span>
-                    <code className="inspector-id">{inspectedRow.key}</code>
-                    <span className="inspector-title">{inspectedRow.title}</span>
-                  </div>
-                  <div className="inspector-meta">
-                    {tableEnriched ? (
-                      <>
-                        <code className={`meta-kv ${inspectedRow.has_pii ? 'flagged' : 'clean'}`}>
-                          has_pii: {String(inspectedRow.has_pii)}
-                        </code>
-                        <span className="meta-sep" aria-hidden="true">
-                          ·
-                        </span>
-                        <code className="meta-kv">
-                          pii_types:{' '}
-                          {inspectedRow.pii_types.length
-                            ? `[${inspectedRow.pii_types.join(', ')}]`
-                            : '[]'}
-                        </code>
-                      </>
-                    ) : (
-                      <span className={`meta-status ${inspectedRow.has_pii ? 'warn' : ''}`}>
-                        {inspectedRow.has_pii
-                          ? `Contains ${inspectedRow.pii_types.map(t => labels[t] ?? t).join(' and ')}; invisible to queries`
-                          : 'No configured entities found'}
-                      </span>
-                    )}
-                  </div>
-                </div>
-                <div className="inspector-body">
-                  <ConversationTurns row={inspectedRow} />
-                </div>
-                <p className="inspector-caption">
-                  {slide === 0
-                    ? inspectedRow.has_pii
-                      ? 'Highlighted spans show sensitive entities inside the raw text that LanceDB cannot filter without entity columns'
-                      : 'This conversation has no configured entities, but without entity columns you cannot distinguish clean rows from flagged ones'
-                    : inspectedRow.has_pii
-                      ? `DataFog detects ${inspectedRow.pii_types.map(t => labels[t] ?? t).join(' and ')} during ingestion and stores both entity columns alongside the row in training_data`
-                      : 'DataFog finds no configured entities in this row and writes has_pii = false so training queries can select it'}
-                </p>
-              </div>
-
-              <div className="utility-row">
-                <button type="button" className="text-button" onClick={() => setReplay(value => value + 1)}>
-                  <Icon name="replay" /> Replay animation
-                </button>
-                <span className="checks-note">
-                  Sample checks email, phone, SSN, and credit card; local models handle custom labels (names, orgs, medical or legal terms) in the same UDF with no external LLM calls
-                </span>
-              </div>
+              <p className="checks-note">
+                This example checks for email addresses, phone numbers, Social Security numbers, and credit card numbers.
+              </p>
             </>
           )}
 
@@ -662,72 +596,11 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="curate-grid">
-                <div className="curate-table">
-                  <TrainingTable
-                    tableRows={filteredRows}
-                    enriched
-                    populated
-                    activeId={inspectedRow.asset_id}
-                    onSelect={setActiveId}
-                    footerText={`${filteredRows.length} of ${rows.length} rows selected`}
-                  />
-                  <div className="manifest-row">
-                    <button type="button" className="secondary" onClick={downloadManifest}>
-                      <Icon name="download" /> Download batch manifest (JSON)
-                    </button>
-                  </div>
-                </div>
-
-                <div className="inspector-card curate-inspector" aria-label="Selected row details">
-                  <div className="inspector-head">
-                    <div className="inspector-title-group">
-                      <span className="inspector-eyebrow">Row preview</span>
-                      <code className="inspector-id">{inspectedRow.key}</code>
-                      <span className="inspector-title">{inspectedRow.title}</span>
-                    </div>
-                    {inspectedRow.has_pii && (
-                      <div className="mode-toggle" role="group" aria-label="Text preview mode">
-                        <button
-                          type="button"
-                          aria-pressed={viewMode === 'original'}
-                          onClick={() => setViewMode('original')}
-                        >
-                          Detected
-                        </button>
-                        <button
-                          type="button"
-                          aria-pressed={viewMode === 'redacted'}
-                          onClick={() => setViewMode('redacted')}
-                        >
-                          Redacted
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                  <div className="inspector-tags">
-                    <code className={`meta-kv ${inspectedRow.has_pii ? 'flagged' : 'clean'}`}>
-                      has_pii: {String(inspectedRow.has_pii)}
-                    </code>
-                    <span className="meta-sep" aria-hidden="true">
-                      ·
-                    </span>
-                    <code className="meta-kv">
-                      pii_types:{' '}
-                      {inspectedRow.pii_types.length ? `[${inspectedRow.pii_types.join(', ')}]` : '[]'}
-                    </code>
-                  </div>
-                  <div className="inspector-body">
-                    <ConversationTurns row={inspectedRow} redacted={inspectedRow.has_pii && viewMode === 'redacted'} />
-                  </div>
-                  <p className="inspector-caption">
-                    {inspectedRow.has_pii
-                      ? viewMode === 'redacted'
-                        ? 'Redacted preview: detected entities are replaced inline, so the row can stay in the batch'
-                        : 'Flagged rows stay auditable by entity type, ready to exclude or route to redaction'
-                      : 'No configured entities found, so this row is in the clean batch'}
-                  </p>
-                </div>
+              <TrainingTable tableRows={filteredRows} enriched showDetails />
+              <div className="manifest-row">
+                <button type="button" className="secondary" onClick={downloadManifest}>
+                  <Icon name="download" /> Download batch manifest (JSON)
+                </button>
               </div>
 
               <section className="implementation">
@@ -795,7 +668,7 @@ export default function App() {
           type="button"
           className="nav-button"
           disabled={slide === 0}
-          onClick={() => goToSlide(slide - 1)}
+          onClick={() => setSlide(slide - 1)}
           aria-label="Previous step"
         >
           <Icon name="left" />
@@ -809,7 +682,7 @@ export default function App() {
               type="button"
               tabIndex={-1}
               aria-current={index === slide ? 'step' : undefined}
-              onClick={() => goToSlide(index)}
+              onClick={() => setSlide(index)}
             >
               <span />
             </button>
