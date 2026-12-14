@@ -51,7 +51,7 @@ const slides = [
     nav: 'The training data gap',
     heading: 'Prepare cleaner training data in LanceDB',
     intro:
-      'The highlighted details are buried in conversation text. Without a PII flag, a training query has to check the text of each row.',
+      'Teams use LanceDB to store customer conversations for model training. Those conversations often contain sensitive personal information (PII). DataFog detects that information during ingestion, helping researchers select cleaner training data.',
   },
   {
     nav: 'Add entity columns',
